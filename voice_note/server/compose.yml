@@ -1,14 +1,14 @@
-version: '2'
-
 services:
 
   stt:
     build:
       context: .
-      dockerfile: stt/Dockerfile
+      dockerfile: Dockerfile
+      target: stt
     container_name: voice_note_stt
     environment:
       CHAT_URI: ws://chat:12346
+      CONVERSATIONS_DIR: /usr/src/workspace/conversations
     ports:
       - 12345:12345
     volumes:
@@ -69,7 +69,6 @@ services:
       - "draft-mtp"
     volumes:
       - ../models/chat/Qwen3.8-27B-GSQ-RCO-GGUF:/models:ro
-      - ../logs:/usr/src/app/logs
     expose:
       - 8080
     ports:
@@ -87,7 +86,8 @@ services:
   tts:
     build:
       context: .
-      dockerfile: tts/Dockerfile
+      dockerfile: Dockerfile
+      target: tts
     container_name: voice_note_tts
     volumes:
       - ../models/tts-1.6b-en_fr:/usr/src/app/models/tts-1.6b-en_fr:ro

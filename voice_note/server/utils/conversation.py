@@ -1,10 +1,12 @@
 import json
+import os
 import wave
 import time
 import numpy as np
+from pathlib import Path
 from typing import Dict, List
 
-from server.utils.audio import AudioConfig
+from server.utils.audio import AudioConfig, PA_FLOAT32
 from server.utils.misc import BASE_DIR
 
 
@@ -19,7 +21,8 @@ class Conversation:
     def __init__(self):
         self.turns: List[Dict] = []
         self.assistant_audio_buffer = b""
-        self.save_dir = BASE_DIR.parent / 'workspace' / 'conversations'
+        self.save_dir = Path(os.getenv(
+            'CONVERSATIONS_DIR', str(BASE_DIR.parent / 'workspace' / 'conversations')))
         self.save_path = self.save_dir / time.strftime("%Y%m%d-%H%M%S")
         self.save_path.mkdir(parents=True, exist_ok=True)
 
@@ -73,7 +76,7 @@ class Conversation:
         audio_to_save = audio_bytes
         sample_width = audio_config.sample_size
 
-        if audio_config.format == 1:  # pyaudio.paFloat32
+        if audio_config.format == PA_FLOAT32:
             audio_to_save = _float_to_int16(audio_bytes)
             sample_width = 2  # 16-bit integer
 

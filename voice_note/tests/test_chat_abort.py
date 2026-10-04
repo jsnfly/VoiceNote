@@ -3,28 +3,24 @@ import asyncio
 import pytest
 
 from server.chat.chat import ChatServer
-from server.utils.streaming_connection import POLL_INTERVAL, StreamReset
+from server.utils.streaming_connection import StreamReset
 
+POLL_INTERVAL = 0.005
 ABORT_TIMEOUT = 2.0
 
 
 class FakeStream:
-    """Mimics StreamingConnection.send/recv semantics without a websocket."""
+    """Mimics StreamingConnection.send semantics without a websocket."""
 
     def __init__(self, communication_id=None):
         self.communication_id = communication_id
         self.sent = []
-        self._queued = []
 
-    def send(self, data):
+    async def send(self, data):
         if self.communication_id is None or data.get('id') == self.communication_id:
             self.sent.append(data)
         else:
             raise StreamReset('Invalid message ID', self.communication_id)
-
-    def recv(self):
-        queued, self._queued = self._queued, []
-        return queued
 
 
 class FakePi:

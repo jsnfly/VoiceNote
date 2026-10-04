@@ -1,11 +1,10 @@
 from types import SimpleNamespace
 
-import pyaudio
 import pytest
 import torch
 from transformers import StoppingCriteriaList
 
-from server.utils.audio import AudioConfig
+from server.utils.audio import AudioConfig, PA_INT16
 from server.utils.sample import Sample, _stitch
 
 SAMPLE_RATE = 16_000
@@ -40,7 +39,7 @@ class CancelledCriteria:
 
 
 def make_sample(seconds: float) -> Sample:
-    config = AudioConfig(pyaudio.paInt16, 1, SAMPLE_RATE)
+    config = AudioConfig(PA_INT16, 1, SAMPLE_RATE)
     fragments = [b'\x00\x00' * int(SAMPLE_RATE * seconds)]
     return Sample(fragments, config)
 

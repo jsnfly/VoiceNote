@@ -3,8 +3,8 @@ import base64
 from typing import Dict, Union
 
 
-# TODO: should this be a class?
 class Message:
+    """Wraps a message dict and encodes/decodes it to JSON, with bytes as base64 fields."""
 
     # Define recursive types.
     DataValue = Union[str, bytes, "DataDict"]

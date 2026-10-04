@@ -8,9 +8,9 @@ ENV PI_TELEMETRY=0
 
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip && rm -rf /var/lib/apt/lists/*
 
-COPY package.json server/package.json
+COPY package.json package-lock.json server/
 WORKDIR /usr/src/app/server
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 WORKDIR /usr/src/app
 
 COPY chat/requirements.txt server/chat/requirements.txt

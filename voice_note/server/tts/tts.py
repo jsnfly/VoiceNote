@@ -1,19 +1,24 @@
 import asyncio
-from moshi.models.loaders import CheckpointInfo
-from moshi.models.tts import ConditionAttributes, Entry, LMGen, TTSModel
+import logging
 from pathlib import Path
+from typing import Optional
 import torch
 import typing as tp
 
-from server.base_server import BaseServer
-from server.utils.streaming_connection import POLL_INTERVAL, StreamReset
+from moshi.models.loaders import CheckpointInfo
+from moshi.models.tts import ConditionAttributes, Entry, LMGen, TTSModel
 
+from server.base_server import BaseServer
+from server.utils.misc import BASE_DIR
+from server.utils.streaming_connection import StreamReset
+
+logger = logging.getLogger(__name__)
 
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 if DEVICE == 'cuda':
     torch.backends.cudnn.benchmark = True
-MODEL_DIR = Path('./models/tts-1.6b-en_fr')
-VOICE_PATH = Path('./models/tts-voices/expresso/ex01-ex02_fast_001_channel2_73s.wav.1e68beda@240.safetensors')
+MODEL_DIR = BASE_DIR / 'models/tts-1.6b-en_fr'
+VOICE_PATH = BASE_DIR / 'models/tts-voices/expresso/ex01-ex02_fast_001_channel2_73s.wav.1e68beda@240.safetensors'
 
 
 class AsyncTTSGenerator:
@@ -68,7 +73,7 @@ class AsyncTTSGenerator:
         output_token, consumed_new_word = self.tts_model.machine.process(self.offset, self.state, predicted_token)
         if consumed_new_word:
             word, step = self.state.transcript[-1]
-            print(f"Step {step}: Model consumed word -> '{word}'", flush=True)
+            logger.debug("Step %s: Model consumed word -> '%s'", step, word)
         text_tokens[0] = output_token
 
     def _on_audio_hook(self, audio_tokens: torch.Tensor):
@@ -122,7 +127,7 @@ class AsyncTTSGenerator:
                         # more text.
                         flushed = self.offset >= self.text_starved_step + self._flush_frames
                         if flushed and not self.finished:
-                            await asyncio.sleep(POLL_INTERVAL)
+                            await asyncio.sleep(0.005)
                             continue
                     else:
                         self.text_starved_step = None
@@ -168,7 +173,7 @@ class AsyncTTSGenerator:
                     self.offset += 1
                     await asyncio.sleep(0)  # Yield control without adding latency
         except asyncio.CancelledError:
-            print("Generation loop cancelled.", flush=True)
+            logger.debug('Generation loop cancelled.')
         finally:
             await self.audio_queue.put(None)  # Sentinel to signal end of audio
 
@@ -180,7 +185,7 @@ class AsyncTTSGenerator:
 
     async def add_text(self, text: str):
         """Adds a piece of text to be synthesized."""
-        print(f"---> Streaming in text: '{text}'", flush=True)
+        logger.debug("Streaming in text: '%s'", text)
         entries = self.tts_model.prepare_script([text], padding_between=1)
 
         if not self.first_chunk_processed:
@@ -202,12 +207,12 @@ class AsyncTTSGenerator:
         await self.text_queue.put(None)
 
     async def get_audio_chunk(self) -> tp.Optional[torch.Tensor]:
-        """Retrieves the next available chunk of audio."""
+        """Retrieves the next available chunk of audio (None signals the end of the stream)."""
         return await self.audio_queue.get()
 
     async def restart(self):
         """Stops the current generation and resets the state for a new one."""
-        print("\nRestarting generator...", flush=True)
+        logger.debug('Restarting generator...')
         if self.generation_task:
             self.generation_task.cancel()
             try:
@@ -227,94 +232,140 @@ class AsyncTTSGenerator:
 
 class TTSServer(BaseServer):
     def __init__(self, host: str, port: int):
-        super().__init__("tts", host, port)
+        super().__init__('tts', host, port)
         checkpoint_info = CheckpointInfo.from_hf_repo(
-            "DUMMY_REPO",  # Repo name is not used when all paths are local
-            moshi_weights=MODEL_DIR / "dsm_tts_1e68beda@240.safetensors",
-            mimi_weights=MODEL_DIR / "tokenizer-e351c8d8-checkpoint125.safetensors",
-            tokenizer=MODEL_DIR / "tokenizer_spm_8k_en_fr_audio.model",
-            config_path=MODEL_DIR / "config.json",
+            'DUMMY_REPO',  # Repo name is not used when all paths are local
+            moshi_weights=MODEL_DIR / 'dsm_tts_1e68beda@240.safetensors',
+            mimi_weights=MODEL_DIR / 'tokenizer-e351c8d8-checkpoint125.safetensors',
+            tokenizer=MODEL_DIR / 'tokenizer_spm_8k_en_fr_audio.model',
+            config_path=MODEL_DIR / 'config.json',
         )
         tts_model = TTSModel.from_checkpoint_info(checkpoint_info, n_q=32, temp=0.6, device=DEVICE)
         condition_attributes = tts_model.make_condition_attributes([VOICE_PATH], cfg_coef=2.0)
         self.generator = AsyncTTSGenerator(tts_model, condition_attributes)
 
         self.audio_config = {
-            'format': 1,  # 1 is pyaudio.paFloat32.
+            'format': 1,  # pyaudio.PA_FLOAT32; see server.utils.audio
             'channels': 1,
             'rate': tts_model.mimi.sample_rate
         }
 
     async def warmup(self) -> None:
         """Runs a short dummy generation to prime CUDA kernels and first-call paths."""
-        print("Warming up TTS...", flush=True)
+        logger.info('Warming up TTS...')
         await self.generator.start()
         await self.generator.add_text('Warmup.')
         await self.generator.finish()
         while await self.generator.get_audio_chunk() is not None:
             pass
         await self.generator.restart()
-        print("TTS warmup complete.", flush=True)
+        logger.info('TTS warmup complete.')
 
     async def _handle_workload(self) -> None:
+        """Serves one client connection: feeds text into the generator and streams audio out.
+
+        Three things can happen at any time: a text message arrives, the generator produced a
+        chunk of audio, or the stream was reset (client interrupted). Each is awaited as a task
+        and respawned after being handled.
+        """
         await self.generator.start()
+        text_task: Optional[asyncio.Task] = None
+        audio_task: Optional[asyncio.Task] = None
+        reset_waiter: Optional[asyncio.Task] = None
+        try:
+            request_id = None
+            finished = False
+            text_buffer = ''
 
-        current_id = None
-        generating_id = None
-        received = []
-        while True:
-            try:
-                received += self._recv_client_messages()
+            text_task = asyncio.create_task(self.streams['client'].get())
+            audio_task = asyncio.create_task(self.generator.get_audio_chunk())
+            reset_waiter = asyncio.create_task(self.streams['client'].reset_event.wait())
 
-                # Discard data for a previous id. Necessary, because the StreamReset (and with that the clearing of
-                # `received`) happens only after it was attempted to send a response.
-                if len(received) > 1 and received[0]['id'] != received[-1]['id']:
-                    received = [data for data in received if data['id'] == received[-1]['id']]
+            while True:
+                try:
+                    done, _ = await asyncio.wait({text_task, audio_task, reset_waiter},
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if reset_waiter in done:
+                        # The client interrupted: handled by the unified reset dance below.
+                        raise StreamReset('Client stream was reset', None)
 
-                if len(received) > 0:
-                    current_id = received[0]['id']
-                    text = ''.join(msg['text'] for msg in received)
-                    finished = received[-1]['status'] == 'FINISHED'
+                    if audio_task in done:
+                        chunk = audio_task.result()
+                        if request_id is not None:
+                            if chunk is None:
+                                if finished:
+                                    await self.streams['client'].send({'audio': b'', 'status': 'FINISHED',
+                                                                       'id': request_id, 'config': self.audio_config})
+                                await self.generator.restart()
+                                request_id = None
+                                finished = False
+                            else:
+                                await self.streams['client'].send({'audio': chunk.cpu().numpy().tobytes(),
+                                                                   'status': 'GENERATING', 'id': request_id,
+                                                                   'config': self.audio_config})
+                        audio_task = asyncio.create_task(self.generator.get_audio_chunk())
 
-                    if len(text.split()) >= 2 or finished:
-                        # Only add whole words or the end of the text.
-                        # A reset does not necessarily reach us via a failed send (e.g. when the generator was idle).
-                        # Therefore restart explicitly when the id changes, so text of the new request cannot leak
-                        # into the stale state of the previous generation.
-                        if generating_id != current_id:
+                    if text_task in done:
+                        msg = text_task.result()  # ConnectionError propagates and ends the workload.
+                        if request_id != msg['id']:
+                            # A reset does not necessarily reach us via a failed send (e.g. when
+                            # the generator was idle). Restart on every id change, so text of a
+                            # new request cannot leak into stale generation state.
+                            # Cancel the audio pump first: the restart makes the cancelled
+                            # generation task emit its end-of-stream sentinel into the old queue,
+                            # and a pump waiting on that queue must not mistake it for the real
+                            # end of the stream.
+                            audio_task.cancel()
+                            if audio_task.done() and not audio_task.cancelled():
+                                audio_task.exception()
                             await self.generator.restart()
-                            generating_id = current_id
-                        await self.generator.add_text(text)
-                        received = []
-                    if finished and not self.generator.finished:
-                        # finish() queues a sentinel; calling it on every poll would pile them up.
-                        await self.generator.finish()
+                            audio_task = asyncio.create_task(self.generator.get_audio_chunk())
+                            request_id = msg['id']
+                            finished = False
+                            text_buffer = ''
 
-                if current_id is not None and not self.generator.audio_queue.empty():
-                    audio = await self.generator.get_audio_chunk()
-                    if audio is None:
-                        if finished:
-                            self.streams['client'].send({'audio': b'', 'status': 'FINISHED', 'id': current_id,
-                                                         'config': self.audio_config})
-                        await self.generator.restart()
-                        current_id = None
-                        generating_id = None
-                        finished = False  # Reset
-                    else:
-                        bytes_ = audio.cpu().numpy().tobytes()
-                        self.streams['client'].send({'audio': bytes_, 'status': 'GENERATING', 'id': current_id,
-                                                     'config': self.audio_config})
-
-                await asyncio.sleep(POLL_INTERVAL)
-            except StreamReset:
-                await self.generator.restart()
-                current_id = None
-                generating_id = None
-            except ConnectionError:
-                break
+                        text_buffer += msg.get('text', '')
+                        if msg['status'] == 'FINISHED':
+                            finished = True
+                        if text_buffer and (len(text_buffer.split()) >= 2 or finished):
+                            # Only add whole words or the end of the text.
+                            await self.generator.add_text(text_buffer)
+                            text_buffer = ''
+                        if finished and not self.generator.finished:
+                            # finish() queues a sentinel; calling it repeatedly would pile them up.
+                            await self.generator.finish()
+                        text_task = asyncio.create_task(self.streams['client'].get())
+                except StreamReset:
+                    # Unified reset dance: reached via the reset event or via a stale send that
+                    # raced it. Drop everything in flight and start fresh; keep serving.
+                    text_task.cancel()
+                    audio_task.cancel()
+                    reset_waiter.cancel()
+                    # Consume outcomes of tasks that finished before the reset, so finished
+                    # tasks never carry unretrieved exceptions. Their results are always stale
+                    # (the pump only queues id-valid messages), so they are dropped.
+                    for task in (text_task, audio_task):
+                        if task.done() and not task.cancelled():
+                            task.exception()
+                    await self.generator.restart()
+                    request_id = None
+                    finished = False
+                    text_buffer = ''
+                    text_task = asyncio.create_task(self.streams['client'].get())
+                    audio_task = asyncio.create_task(self.generator.get_audio_chunk())
+                    reset_waiter = asyncio.create_task(self.streams['client'].reset_event.wait())
+        except ConnectionError:
+            return
+        finally:
+            pending = [task for task in (text_task, audio_task, reset_waiter) if task is not None]
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s [%(name)s] %(message)s',
+                        datefmt='%H:%M:%S')
     server = TTSServer('0.0.0.0', 12347)
     await server.warmup()
     await server.serve_forever()

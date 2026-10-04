@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from torchaudio.transforms import Resample
 from typing import List
@@ -29,12 +30,13 @@ class Sample:
     def __init__(self, fragments: List[bytes], audio_config: AudioConfig):
         self.fragments = fragments
         self.audio_config = audio_config
-        self.resampler = Resample(audio_config.rate, 16_000)
+        self.resampler = Resample(audio_config.rate, SAMPLE_RATE)
         self.result = None
 
     @property
     def audio_data(self) -> torch.Tensor:
-        data = torch.asarray(self.get_audio_bytes(), dtype=torch.int16).float()
+        data = torch.from_numpy(
+            np.frombuffer(self.get_audio_bytes(), dtype=np.int16).astype(np.float32))
 
         # Is also done in OpenAI's whisper implementation in whisper#load_audio and seems to make data similar to the
         # result of that.

@@ -1,32 +1,35 @@
 import asyncio
+import os
 import pyaudio
 import FreeSimpleGUI as sg
+from functools import lru_cache
 from uuid import uuid4
 import websockets
-from functools import lru_cache
-from server.utils.audio import audio
-from server.utils.streaming_connection import StreamingConnection, POLL_INTERVAL
+
+from server.utils.streaming_connection import StreamingConnection
+
+SERVER_URI = os.getenv('SERVER_URI', 'ws://localhost:12345')
+TICK = 0.01  # UI loop interval.
 
 INPUT_DEVICE_INDEX = None
 AUDIO_FORMAT = pyaudio.paInt16  # https://en.wikipedia.org/wiki/Audio_bit_depth
 NUM_CHANNELS = 1  # Number of audio channels
 
+audio = pyaudio.PyAudio()
 
-async def start_recording(connection, input_device_index, values):
+
+async def start_recording(connection, input_device_index):
     id_ = str(uuid4())
-    connection.reset(id_)
-    connection.send({
+    await connection.reset(id_)
+    await connection.send({
         'audio_config': get_audio_config(input_device_index),
         'id': id_,
         'status': 'INITIALIZING'
     })
 
     def _callback(in_data, *args):
-        try:
-            connection.send({'audio': in_data, 'id': id_, 'status': 'RECORDING'})
-            return None, pyaudio.paContinue
-        except BrokenPipeError:
-            return None, pyaudio.paComplete
+        connection.send_threadsafe({'audio': in_data, 'id': id_, 'status': 'RECORDING'})
+        return None, pyaudio.paContinue
 
     stream = audio.open(
         **get_audio_config(input_device_index),
@@ -52,11 +55,11 @@ def get_audio_config(input_device_index):
     }
 
 
-def stop_recording(connection, stream):
+async def stop_recording(connection, stream):
     if stream is not None:
         stream.stop_stream()
         stream.close()
-        connection.send({'audio': b'', 'id': connection.communication_id, 'status': 'FINISHED'})
+        await connection.send({'audio': b'', 'id': connection.communication_id, 'status': 'FINISHED'})
 
 
 def start_playback(config, data):
@@ -89,7 +92,7 @@ def stop_playback(stream):
 
 
 def recv_messages(connection, text_messages, audio_messages):
-    messages = connection.recv()
+    messages = connection.drain()
     for msg in messages:
         if 'text' in msg:
             text_messages.append(msg)
@@ -100,17 +103,16 @@ def recv_messages(connection, text_messages, audio_messages):
 
 
 async def main(window):
-    uri = 'ws://localhost:12345'
     while True:
         try:
-            websocket = await websockets.connect(uri)
+            websocket = await websockets.connect(SERVER_URI)
             window['REC'].update(disabled=False)
             print("Connected.")
             break
         except ConnectionRefusedError:
-            await asyncio.sleep(POLL_INTERVAL)
+            await asyncio.sleep(TICK)
 
-    stream = StreamingConnection("client", websocket)
+    stream = StreamingConnection("client", websocket, eager_switch=False)
     await asyncio.gather(stream.run(), ui(window, stream))
 
 
@@ -124,17 +126,17 @@ async def ui(window, com_stream):
             await com_stream.close()
             break
 
-        await asyncio.sleep(POLL_INTERVAL)
+        await asyncio.sleep(TICK)
 
         if event == 'REC' and window['status'].get() == 'STOPPED':
             playback_stream = stop_playback(playback_stream)
             text_messages, audio_messages = [], []
-            rec_stream = await start_recording(com_stream, INPUT_DEVICE_INDEX, values)
+            rec_stream = await start_recording(com_stream, INPUT_DEVICE_INDEX)
             window['status'].update('RECORDING')
             window['message'].update('')
         elif event == sg.TIMEOUT_EVENT:
             window['status'].update('STOPPED')
-            rec_stream = stop_recording(com_stream, rec_stream)
+            rec_stream = await stop_recording(com_stream, rec_stream)
             recv_messages(com_stream, text_messages, audio_messages)
 
             if text_messages:
@@ -150,12 +152,12 @@ async def ui(window, com_stream):
                                                  b''.join([msg['audio'] for msg in audio_messages]))
                 audio_messages = []
         elif event in ['Delete', 'New Conversation']:
-            if event != 'Wrong':
-                window['Delete'].update(disabled=True)
-                window['message'].update('')
+            window['Delete'].update(disabled=True)
+            window['message'].update('')
             id_ = str(uuid4())
-            com_stream.reset(id_)
-            com_stream.send({'action': event.upper(), 'save_path': save_path, 'status': 'INITIALIZING', 'id': id_})
+            await com_stream.reset(id_)
+            await com_stream.send({'action': event.upper(), 'save_path': save_path,
+                                   'status': 'INITIALIZING', 'id': id_})
 
 
 if __name__ == '__main__':

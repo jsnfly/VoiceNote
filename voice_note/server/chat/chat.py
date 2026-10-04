@@ -11,7 +11,7 @@ from uuid import uuid4
 from server.base_server import BaseServer
 from server.utils.misc import BASE_DIR
 from server.utils.message import Message
-from server.utils.streaming_connection import POLL_INTERVAL, StreamReset
+from server.utils.streaming_connection import StreamReset
 
 
 logger = logging.getLogger(__name__)
@@ -26,7 +26,11 @@ LOCAL_PI_COMMAND = SERVER_DIR / 'node_modules' / '.bin' / 'pi'
 
 READ_ONLY_TOOLS = 'read,grep,find,ls,set_thinking'
 ALL_TOOLS = 'read,write,edit,bash,grep,find,ls,set_thinking'
-PI_MODEL = 'qwen3.8-27b'
+
+
+def _pi_model() -> str:
+    """The chat model id, sourced from models.template.json (must match the llama.cpp --alias)."""
+    return json.loads(PI_MODELS_TEMPLATE.read_text())['providers']['llamacpp']['models'][0]['id']
 
 USER_MSG_PREFIX = (
     '[The text below is what the user said, auto-transcribed from speech. '
@@ -42,11 +46,15 @@ _THINKING_PLACEHOLDERS = [
 ]
 
 
+PI_MODELS_TEMPLATE = PI_AGENT_DIR / 'models.template.json'
+PI_MODELS_CONFIG = PI_AGENT_DIR / 'models.json'
+
+
 def _write_pi_models_config() -> None:
-    PI_AGENT_DIR.mkdir(parents=True, exist_ok=True)
-    template = json.loads((PI_AGENT_DIR / 'models.json').read_text())
+    """Generates pi-agent/models.json from the committed template with the configured baseUrl."""
+    template = json.loads(PI_MODELS_TEMPLATE.read_text())
     template['providers']['llamacpp']['baseUrl'] = LLAMACPP_BASE_URL
-    (PI_AGENT_DIR / 'models.json').write_text(json.dumps(template, indent=2) + '\n')
+    PI_MODELS_CONFIG.write_text(json.dumps(template, indent=2) + '\n')
 
 
 def _get_pi_command(tools: Union[str, None] = None) -> List[str]:
@@ -58,7 +66,7 @@ def _get_pi_command(tools: Union[str, None] = None) -> List[str]:
     else:
         command = ['pi']  # Resolved via PATH.
 
-    command += ['--mode', 'rpc', '--provider', 'llamacpp', '--model', PI_MODEL, '--thinking', 'off']
+    command += ['--mode', 'rpc', '--provider', 'llamacpp', '--model', _pi_model(), '--thinking', 'off']
 
     if (PI_AGENT_DIR / 'SYSTEM.md').exists():
         command += ['--system-prompt', str(PI_AGENT_DIR / 'SYSTEM.md')]
@@ -207,10 +215,12 @@ class PiRpcClient:
             )
 
         try:
-            return json.loads(line)
+            event = json.loads(line)
         except json.JSONDecodeError as exc:
             decoded = line.decode('utf-8', errors='replace').rstrip()
             raise RuntimeError(f'Pi RPC emitted invalid JSON: {decoded}') from exc
+        logger.debug('pi event: %.300s', json.dumps(event))
+        return event
 
     async def _handle_extension_ui_request(self, event: dict) -> None:
         if event.get('type') != 'extension_ui_request':
@@ -233,19 +243,16 @@ class ChatServer(BaseServer):
         _write_pi_models_config()
         self.pi = PiRpcClient(_get_pi_command(), CHAT_AGENT_CWD)
         self.new_session_requested = False
-        logger.info('Pi agent: model=%s, cwd=%s', PI_MODEL, CHAT_AGENT_CWD)
+        logger.info('Pi agent: model=%s, cwd=%s', _pi_model(), CHAT_AGENT_CWD)
 
         if tts_uri is not None:
             self.connections = {'tts': tts_uri}
 
-    def _recv_client_messages(self) -> List[Message.DataDict]:
-        text_messages = []
-        for msg in super()._recv_client_messages():
-            if msg.get('action') == 'NEW CONVERSATION':
-                self.new_session_requested = True
-            else:
-                text_messages.append(msg)
-        return text_messages
+    async def _on_client_message(self, msg: Message.DataDict) -> bool:
+        if msg.get('action') != 'NEW CONVERSATION':
+            return False
+        self.new_session_requested = True
+        return True
 
     def _get_cutoff_idx(self, received: List[Message.DataDict]) -> int:
         return int(len(received) > 0)
@@ -273,22 +280,22 @@ class ChatServer(BaseServer):
                     and event.get('type') == 'message_update'
                     and event.get('assistantMessageEvent', {}).get('type') == 'thinking_start'
                 ):
-                    self._send_text(request_id, random.choice(_THINKING_PLACEHOLDERS))
+                    await self._send_text(request_id, random.choice(_THINKING_PLACEHOLDERS))
                     placeholder_sent = True
 
                 stream_text = self._extract_text_delta(event)
                 if stream_text:
-                    self._send_text(request_id, stream_text, 'GENERATING')
+                    await self._send_text(request_id, stream_text)
                     chars += len(stream_text)
 
                 if event.get('type') == 'agent_end':
                     error_text = self._extract_agent_error(event)
 
-                self._forward_tts_messages()
+                await self._forward_tts_messages()
                 await asyncio.sleep(0)  # Yield control without adding latency
 
             if error_text:
-                self._send_text(request_id, error_text)
+                await self._send_text(request_id, error_text)
             await self._finish_response(request_id)
             logger.info('[%s] Complete: %s chars', request_id[:8], chars)
         except asyncio.CancelledError:
@@ -304,7 +311,7 @@ class ChatServer(BaseServer):
                 await self._abort_prompt(prompt_iter)
             except Exception:
                 pass
-            self._send_text(request_id, 'Sorry, I ran into an error.', 'GENERATING')
+            await self._send_text(request_id, 'Sorry, I ran into an error.')
             await self._finish_response(request_id)
 
     async def _abort_prompt(self, prompt_iter: Union[AsyncIterator, None]) -> None:
@@ -314,12 +321,14 @@ class ChatServer(BaseServer):
         `pi.abort()` would wait for that lock forever. Closing the generator unwinds it
         (releasing the lock) so the abort can proceed.
         """
+        logger.debug('Aborting prompt')
         if prompt_iter is not None:
             try:
                 await prompt_iter.aclose()
             except Exception:
                 pass
         await self.pi.abort()
+        logger.debug('Abort sent and acknowledged')
 
     @staticmethod
     def _extract_text_delta(event: dict) -> str:
@@ -347,37 +356,35 @@ class ChatServer(BaseServer):
             return None
         return None
 
-    def _send_text(self, request_id: str, text: str, status: str = 'GENERATING') -> None:
-        self.streams['client'].send({'status': 'GENERATING', 'text': text, 'id': request_id})
+    async def _send_text(self, request_id: str, text: str) -> None:
+        await self.streams['client'].send({'status': 'GENERATING', 'text': text, 'id': request_id})
         if 'tts' in self.streams:
-            msg = {'status': status, 'text': text, 'id': request_id}
-            self.streams['tts'].send(msg)
+            await self.streams['tts'].send({'status': 'GENERATING', 'text': text, 'id': request_id})
 
     async def _finish_response(self, request_id: str) -> None:
         if 'tts' not in self.streams:
-            self.streams['client'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
+            await self.streams['client'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
             return
 
-        self.streams['tts'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
-        waiting_for_tts = True
-        while waiting_for_tts:
-            for msg in self.streams['tts'].recv():
-                self.streams['client'].send(msg)
+        await self.streams['tts'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
+        try:
+            while True:
+                msg = await self.streams['tts'].get()
+                await self.streams['client'].send(msg)
                 if msg.get('status') == 'FINISHED':
-                    waiting_for_tts = False
-            await asyncio.sleep(POLL_INTERVAL)
-            if self.streams['tts'].closed and self.streams['tts'].received_q.empty():
-                break
+                    return
+        except ConnectionError:
+            return  # TTS went away; end the response without its confirmation.
 
-    def _forward_tts_messages(self) -> None:
+    async def _forward_tts_messages(self) -> None:
         if 'tts' not in self.streams:
             return
 
-        for tts_msg in self.streams['tts'].recv():
-            self.streams['client'].send(tts_msg)
+        for tts_msg in self.streams['tts'].drain():
+            await self.streams['client'].send(tts_msg)
 
 
 if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s [%(name)s] %(message)s',
-                        datefmt='%H:%M:%S')
-    asyncio.run(ChatServer('0.0.0.0', '12346', TTS_URI).serve_forever())
+    logging.basicConfig(level=os.getenv('CHAT_LOG_LEVEL', 'INFO'),
+                        format='%(asctime)s %(levelname)s [%(name)s] %(message)s', datefmt='%H:%M:%S')
+    asyncio.run(ChatServer('0.0.0.0', 12346, TTS_URI).serve_forever())
