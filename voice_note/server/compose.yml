@@ -60,15 +60,15 @@ services:
       - --port
       - "8080"
       - --model
-      - /models/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf
+      - /models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf
       - --alias
-      - qwen3.8-27b
+      - muse-glimmer-1.5-30b
       - --ctx-size
       - "32768"
-      - "--spec-type"
-      - "draft-mtp"
+      - --reasoning-effort
+      - low
     volumes:
-      - ../models/chat/Qwen3.8-27B-GSQ-RCO-GGUF:/models:ro
+      - ../models/chat/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:/models:ro
     expose:
       - 8080
     ports:

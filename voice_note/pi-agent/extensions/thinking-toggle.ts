@@ -2,9 +2,7 @@ import type { ExtensionAPI, AgentToolResult, BeforeProviderRequestEvent, Message
 import { Type, type Static } from "typebox";
 
 const LEVELS = ["off", "on"] as const;
-// pi's internal thinking level used when the mode is "on".
-// "medium" is sent by pi-ai as reasoning_effort: "medium", which the llama.cpp
-// chat templates accept (they reject pi's other level names like "high").
+// Muse's lowest supported effort is "low". Without an explicit effort it defaults to "xhigh".
 const ON_LEVEL = "medium";
 
 const Params = Type.Object({
@@ -19,7 +17,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "set_thinking",
 		label: "Set Thinking",
-		description: "Turn thinking mode on or off. Omit level to read the current value.",
+		description: "Set reasoning effort to medium (on) or low (off). Omit level to read the current value.",
 		promptSnippet: "set_thinking('on'|'off') — turn thinking mode on or off",
 		promptGuidelines: [
 			"Use set_thinking when the user asks to enable/disable thinking or asks what mode is active.",
@@ -47,28 +45,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// Forcefully apply the current thinking mode to every outgoing provider request.
-	//
-	// WHY THIS IS STILL NEEDED (verified against pi 0.85.1, current latest):
-	// pi-coding-agent's SDK builds the Agent without wiring `prepareNextTurn`
-	// (dist/core/sdk.js: `new Agent({...})` omits it). pi-agent-core's agent loop
-	// only refreshes `config.reasoning` via `config.prepareNextTurn?.()`, which is
-	// therefore never invoked. So a tool that calls `pi.setThinkingLevel(level)`
-	// mid-run updates `agent.state.thinkingLevel` immediately, but the agent's OWN
-	// next assistant turn in the same run still uses the OLD reasoning value — the
-	// new level would only take effect on the next user prompt. Since
-	// `before_provider_request` fires on every provider request with the FINAL
-	// built payload, and its return value REPLACES what gets sent, we re-derive
-	// the thinking flag from the live `pi.getThinkingLevel()` here. This makes a
-	// tool-invoked toggle take effect on the very next assistant turn.
-	//
-	// With "on", pi-ai additionally sends reasoning_effort (from ON_LEVEL), which
-	// llama.cpp accepts. With "off", pi-ai sends no reasoning_effort at all.
-	// `preserve_thinking` is NOT a recognized llama.cpp kwarg and is dropped here.
+	// Pi 0.85.1 can reuse the old reasoning value after a tool call. Read the
+	// live level for each request so a toggle takes effect within the same turn.
 	pi.on("before_provider_request", async (event: BeforeProviderRequestEvent) => {
 		const payload = event.payload as Record<string, unknown>;
 		const level = pi.getThinkingLevel();
-		payload.chat_template_kwargs = { enable_thinking: level !== "off" };
+		payload.reasoning_effort = level === "off" ? "low" : ON_LEVEL;
 
 		if (process.env.PI_DEBUG_PAYLOAD === "1") {
 			console.error("=== PROVIDER REQUEST ===");

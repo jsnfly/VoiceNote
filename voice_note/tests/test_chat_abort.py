@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from server.chat import chat
 from server.chat.chat import ChatServer
 from server.utils.streaming_connection import StreamReset
 
@@ -49,6 +50,77 @@ def make_server(client_stream, pi=None) -> ChatServer:
     server.new_session_requested = False
     server.streams = {'client': client_stream}
     return server
+
+
+async def test_fast_reply_has_no_thinking_placeholder():
+    prompts = []
+
+    async def prompt(message):
+        prompts.append(message)
+        yield {'type': 'message_update', 'assistantMessageEvent': {'type': 'thinking_start'}}
+        yield {'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'Hi!'}}
+
+    client = FakeStream()
+    server = make_server(client)
+    server.pi.prompt = prompt
+    await server._run_workload([{'id': 'req', 'text': 'Hello'}])
+    assert prompts == ['Hello']
+    assert ''.join(msg['text'] for msg in client.sent) == 'Hi!'
+
+
+async def test_slow_reply_speaks_once_while_pi_is_silent(monkeypatch):
+    monkeypatch.setattr(chat, '_THINKING_DELAY', 0.01)
+    monkeypatch.setattr(chat, '_THINKING_PLACEHOLDERS', ['Thinking...'])
+    client = FakeStream()
+    server = make_server(client)
+    audio = asyncio.Queue()
+    tts = FakeStream()
+    tts.get = audio.get
+    server.streams['tts'] = tts
+
+    async def prompt(message):
+        thinking = {'type': 'message_update', 'assistantMessageEvent': {'type': 'thinking_start'}}
+        yield thinking
+        yield thinking
+        while not tts.sent:
+            await asyncio.sleep(POLL_INTERVAL)
+        await audio.put({'id': 'req', 'status': 'GENERATING', 'audio': b'placeholder'})
+        while len(client.sent) < 2:
+            await asyncio.sleep(POLL_INTERVAL)
+        yield {'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'Hi!'}}
+        yield thinking
+        await audio.put({'id': 'req', 'status': 'FINISHED', 'audio': b''})
+
+    server.pi.prompt = prompt
+    await asyncio.wait_for(server._run_workload([{'id': 'req', 'text': 'Hello'}]), ABORT_TIMEOUT)
+    assert [m.get('text', m.get('audio')) for m in client.sent] == ['Thinking... ', b'placeholder', 'Hi!', b'']
+    assert tts.sent == [
+        {'id': 'req', 'status': 'GENERATING', 'text': 'Thinking... '},
+        {'id': 'req', 'status': 'GENERATING', 'text': 'Hi!'},
+        {'id': 'req', 'status': 'FINISHED', 'text': ''},
+    ]
+
+
+async def test_interruption_cancels_pending_placeholder(monkeypatch):
+    monkeypatch.setattr(chat, '_THINKING_DELAY', 0.03)
+    client = FakeStream()
+    server = make_server(client)
+    waiting = asyncio.Event()
+
+    async def prompt(message):
+        yield {'type': 'message_update', 'assistantMessageEvent': {'type': 'thinking_start'}}
+        waiting.set()
+        await asyncio.Future()
+
+    server.pi.prompt = prompt
+    task = asyncio.create_task(server._run_workload([{'id': 'req', 'text': 'Hello'}]))
+    await asyncio.wait_for(waiting.wait(), ABORT_TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.05)
+    assert not client.sent
+    assert server.pi.abort_called
 
 
 @pytest.mark.asyncio

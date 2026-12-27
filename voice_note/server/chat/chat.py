@@ -4,7 +4,9 @@ import logging
 import os
 import random
 import shlex
+import time
 from collections import deque
+from pathlib import Path
 from typing import AsyncIterator, List, Union
 from uuid import uuid4
 
@@ -19,25 +21,15 @@ logger = logging.getLogger(__name__)
 TTS_URI = os.getenv('TTS_URI', 'ws://localhost:12347')
 CHAT_AGENT_CWD = os.getenv('CHAT_AGENT_CWD', str(BASE_DIR.parent / 'workspace'))
 PI_AGENT_DIR = BASE_DIR / 'pi-agent'
+PI_MODELS_TEMPLATE = PI_AGENT_DIR / 'models.template.json'
 LLAMACPP_BASE_URL = os.getenv('LLAMACPP_BASE_URL', 'http://localhost:8080/v1')
 CHAT_TOOLS = os.getenv('CHAT_TOOLS', 'read-only')
-SERVER_DIR = BASE_DIR / 'server'
-LOCAL_PI_COMMAND = SERVER_DIR / 'node_modules' / '.bin' / 'pi'
+LOCAL_PI_COMMAND = BASE_DIR / 'server' / 'node_modules' / '.bin' / 'pi'
 
 READ_ONLY_TOOLS = 'read,grep,find,ls,set_thinking'
 ALL_TOOLS = 'read,write,edit,bash,grep,find,ls,set_thinking'
 
-
-def _pi_model() -> str:
-    """The chat model id, sourced from models.template.json (must match the llama.cpp --alias)."""
-    return json.loads(PI_MODELS_TEMPLATE.read_text())['providers']['llamacpp']['models'][0]['id']
-
-USER_MSG_PREFIX = (
-    '[The text below is what the user said, auto-transcribed from speech. '
-    'Reply in plain conversational English without any markdown, symbols, '
-    'lists or emojis, unless the user asks for a different language.] '
-)
-
+_THINKING_DELAY = 2.0
 _THINKING_PLACEHOLDERS = [
     "Let me think about that...",
     "Let me think...",
@@ -46,43 +38,30 @@ _THINKING_PLACEHOLDERS = [
 ]
 
 
-PI_MODELS_TEMPLATE = PI_AGENT_DIR / 'models.template.json'
-PI_MODELS_CONFIG = PI_AGENT_DIR / 'models.json'
-
-
-def _write_pi_models_config() -> None:
-    """Generates pi-agent/models.json from the committed template with the configured baseUrl."""
+def write_pi_models_config(agent_dir: Path = PI_AGENT_DIR) -> str:
+    """Write Pi's provider config and return the model ID used by the CLI."""
     template = json.loads(PI_MODELS_TEMPLATE.read_text())
-    template['providers']['llamacpp']['baseUrl'] = LLAMACPP_BASE_URL
-    PI_MODELS_CONFIG.write_text(json.dumps(template, indent=2) + '\n')
+    provider = template['providers']['llamacpp']
+    provider['baseUrl'] = LLAMACPP_BASE_URL
+    (agent_dir / 'models.json').write_text(json.dumps(template, indent=2) + '\n')
+    return provider['models'][0]['id']
 
 
-def _get_pi_command(tools: Union[str, None] = None) -> List[str]:
-    if tools is None:
-        tools = CHAT_TOOLS
-
-    if LOCAL_PI_COMMAND.exists():
-        command = [str(LOCAL_PI_COMMAND)]
-    else:
-        command = ['pi']  # Resolved via PATH.
-
-    command += ['--mode', 'rpc', '--provider', 'llamacpp', '--model', _pi_model(), '--thinking', 'off']
-
-    if (PI_AGENT_DIR / 'SYSTEM.md').exists():
-        command += ['--system-prompt', str(PI_AGENT_DIR / 'SYSTEM.md')]
-
-    if tools == 'all':
-        command += ['--tools', ALL_TOOLS]
-    else:
-        command += ['--tools', READ_ONLY_TOOLS]
-
+def pi_command(model: str, tools: str = CHAT_TOOLS, thinking: str = 'off') -> List[str]:
+    executable = str(LOCAL_PI_COMMAND) if LOCAL_PI_COMMAND.exists() else 'pi'
+    command = [executable, '--mode', 'rpc', '--provider', 'llamacpp', '--model', model,
+               '--thinking', thinking, '--tools', ALL_TOOLS if tools == 'all' else READ_ONLY_TOOLS]
+    system_prompt = PI_AGENT_DIR / 'SYSTEM.md'
+    if system_prompt.exists():
+        command += ['--system-prompt', str(system_prompt)]
     return command
 
 
 class PiRpcClient:
-    def __init__(self, command: List[str], cwd: str):
+    def __init__(self, command: List[str], cwd: str, agent_dir: Path = PI_AGENT_DIR):
         self.command = command
         self.cwd = cwd
+        self.agent_dir = agent_dir
         self.process: asyncio.subprocess.Process | None = None
         self.stderr_task: asyncio.Task | None = None
         self.stderr_lines: deque[str] = deque(maxlen=50)
@@ -94,9 +73,7 @@ class PiRpcClient:
 
         logger.info('Starting Pi RPC process: %s', shlex.join(self.command))
         env = os.environ.copy()
-        # Hard-set (not setdefault) so pi deterministically uses the repo's agent dir instead of
-        # whatever a globally exported PI_CODING_AGENT_DIR might point to.
-        env['PI_CODING_AGENT_DIR'] = str(PI_AGENT_DIR)
+        env['PI_CODING_AGENT_DIR'] = str(self.agent_dir)
         env.setdefault('PI_SKIP_VERSION_CHECK', '1')
         env.setdefault('PI_TELEMETRY', '0')
         try:
@@ -240,10 +217,10 @@ class ChatServer(BaseServer):
 
     def __init__(self, host: str, port: int, tts_uri: Union[str, None] = None):
         super().__init__('chat', host, port)
-        _write_pi_models_config()
-        self.pi = PiRpcClient(_get_pi_command(), CHAT_AGENT_CWD)
+        model = write_pi_models_config()
+        self.pi = PiRpcClient(pi_command(model), CHAT_AGENT_CWD)
         self.new_session_requested = False
-        logger.info('Pi agent: model=%s, cwd=%s', _pi_model(), CHAT_AGENT_CWD)
+        logger.info('Pi agent: model=%s, cwd=%s', model, CHAT_AGENT_CWD)
 
         if tts_uri is not None:
             self.connections = {'tts': tts_uri}
@@ -259,8 +236,21 @@ class ChatServer(BaseServer):
 
     async def _run_workload(self, received: List[Message.DataDict]) -> None:
         request_id = received[0]['id']
-        user_text = received[0]['text']
+        # Forward speech even when Pi stops emitting events while it thinks.
+        audio = asyncio.create_task(self._forward_tts_messages()) if 'tts' in self.streams else None
+        try:
+            await self._generate_reply(request_id, received[0]['text'])
+            if audio is None:
+                await self.streams['client'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
+            else:
+                await self.streams['tts'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
+                await audio
+        finally:
+            if audio is not None:
+                audio.cancel()
+                await asyncio.gather(audio, return_exceptions=True)
 
+    async def _generate_reply(self, request_id: str, user_text: str) -> None:
         display_text = user_text[:100] + '...' if len(user_text) > 100 else user_text
         logger.info('[%s] Prompt: %s', request_id[:8], display_text)
 
@@ -270,33 +260,8 @@ class ChatServer(BaseServer):
                 await self.pi.new_session()
                 self.new_session_requested = False
 
-            chars = 0
-            placeholder_sent = False
-            error_text = None
-            prompt_iter = self.pi.prompt(USER_MSG_PREFIX + user_text)
-            async for event in prompt_iter:
-                if (
-                    not placeholder_sent
-                    and event.get('type') == 'message_update'
-                    and event.get('assistantMessageEvent', {}).get('type') == 'thinking_start'
-                ):
-                    await self._send_text(request_id, random.choice(_THINKING_PLACEHOLDERS))
-                    placeholder_sent = True
-
-                stream_text = self._extract_text_delta(event)
-                if stream_text:
-                    await self._send_text(request_id, stream_text)
-                    chars += len(stream_text)
-
-                if event.get('type') == 'agent_end':
-                    error_text = self._extract_agent_error(event)
-
-                await self._forward_tts_messages()
-                await asyncio.sleep(0)  # Yield control without adding latency
-
-            if error_text:
-                await self._send_text(request_id, error_text)
-            await self._finish_response(request_id)
+            prompt_iter = self.pi.prompt(user_text)
+            chars = await self._stream_reply(request_id, prompt_iter)
             logger.info('[%s] Complete: %s chars', request_id[:8], chars)
         except asyncio.CancelledError:
             await self._abort_prompt(prompt_iter)
@@ -312,7 +277,47 @@ class ChatServer(BaseServer):
             except Exception:
                 pass
             await self._send_text(request_id, 'Sorry, I ran into an error.')
-            await self._finish_response(request_id)
+
+    async def _stream_reply(self, request_id: str, prompt_iter: AsyncIterator[dict]) -> int:
+        started = time.monotonic()
+        chars = 0
+        error_text = None
+        placeholder = None
+        answered = asyncio.Event()
+
+        async def remind_if_slow():
+            try:
+                async with asyncio.timeout(_THINKING_DELAY - (time.monotonic() - started)):
+                    await answered.wait()
+            except TimeoutError:
+                if not answered.is_set():
+                    await self._send_text(request_id, random.choice(_THINKING_PLACEHOLDERS) + ' ')
+
+        try:
+            async for event in prompt_iter:
+                text = self._extract_text_delta(event)
+                if text:
+                    if not chars:
+                        logger.info('[%s] First reply text: %.2fs', request_id[:8], time.monotonic() - started)
+                        answered.set()
+                        if placeholder is not None:
+                            await placeholder  # Finish any send already in progress before the answer.
+                    await self._send_text(request_id, text)
+                    chars += len(text)
+                elif (not chars and placeholder is None and event.get('type') == 'message_update'
+                      and event.get('assistantMessageEvent', {}).get('type') == 'thinking_start'):
+                    placeholder = asyncio.create_task(remind_if_slow())
+                elif event.get('type') == 'agent_end':
+                    error_text = self._extract_agent_error(event)
+                await asyncio.sleep(0)
+        finally:
+            if placeholder is not None:
+                placeholder.cancel()
+                await asyncio.gather(placeholder, return_exceptions=True)
+
+        if error_text:
+            await self._send_text(request_id, error_text)
+        return chars
 
     async def _abort_prompt(self, prompt_iter: Union[AsyncIterator, None]) -> None:
         """Close the prompt generator before aborting pi.
@@ -361,12 +366,7 @@ class ChatServer(BaseServer):
         if 'tts' in self.streams:
             await self.streams['tts'].send({'status': 'GENERATING', 'text': text, 'id': request_id})
 
-    async def _finish_response(self, request_id: str) -> None:
-        if 'tts' not in self.streams:
-            await self.streams['client'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
-            return
-
-        await self.streams['tts'].send({'status': 'FINISHED', 'text': '', 'id': request_id})
+    async def _forward_tts_messages(self) -> None:
         try:
             while True:
                 msg = await self.streams['tts'].get()
@@ -375,13 +375,6 @@ class ChatServer(BaseServer):
                     return
         except ConnectionError:
             return  # TTS went away; end the response without its confirmation.
-
-    async def _forward_tts_messages(self) -> None:
-        if 'tts' not in self.streams:
-            return
-
-        for tts_msg in self.streams['tts'].drain():
-            await self.streams['client'].send(tts_msg)
 
 
 if __name__ == '__main__':

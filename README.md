@@ -7,8 +7,8 @@ A voice chat app that streams conversations with an LLM-based agent and stores t
 The server runs three WebSocket services, chained in a pipeline:
 
 - **STT** receives audio from the client, transcribes it with Whisper, then forwards the transcription to Chat and relays Chat/TTS responses back to the client.
-- **Chat** runs [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) in RPC mode, backed by a llama.cpp model server (Qwen3.8-27B GGUF with draft-MTP speculative decoding). Text deltas stream from Pi to both the client (as text) and TTS (for synthesis).
-- **TTS** receives text chunks from Chat, synthesizes audio with Kyutai TTS, and streams PCM audio back through STT to the client.
+- **Chat** runs [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) in RPC mode with llama.cpp and streams the reply to the client and TTS.
+- **[TTS](voice_note/server/tts/tts.py)** feeds complete words to Kyutai TTS and streams PCM audio back to the client. It splits long replies into segments to keep the voice consistent.
 
 All three services inherit from `BaseServer`, which manages the WebSocket connection lifecycle. The `StreamingConnection` class handles bidirectional send/recv over asyncio queues with ID-based message validation and a reset event, which lets servers cancel in-flight work eagerly (see [Interruption Mechanism](#interruption-mechanism)).
 
@@ -75,11 +75,10 @@ The `PiRpcClient` class manages the subprocess lifecycle and provides `prompt()`
 
 ## Setup
 
-Clone the model repositories into the `models` directory:
+Download the following models. Paths are relative to `voice_note/`:
 
 1. **Speech-to-text**: https://huggingface.co/openai/whisper-large-v3-turbo → `models/whisper-large-v3-turbo`
-2. **Chat model**: a Qwen3.8-27B GGUF quant with MTP draft weights, e.g. `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` → `models/chat/Qwen3.8-27B-GSQ-RCO-GGUF`
-   The compose file runs llama.cpp with `--spec-type draft-mtp`, which requires the MTP draft weights in the GGUF. The `--alias` (`qwen3.8-27b`) must match the model `id` in `pi-agent/models.template.json` (see [Pi Agent Configuration](#pi-agent-configuration)).
+2. **Chat**: [Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/blob/main/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf) → `models/chat/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/`
 3. **Text-to-speech**: https://huggingface.co/kyutai/tts-1.6b-en_fr → `models/tts-1.6b-en_fr`
    and https://huggingface.co/kyutai/tts-voices → `models/tts-voices`
 
@@ -90,25 +89,19 @@ cd voice_note/server
 ./run.sh
 ```
 
-This starts all four containers (stt, chat, llamacpp, tts) via Docker Compose (`run.sh` just creates the `logs/` and `workspace/conversations/` directories first; a plain `docker compose up -d --build` from `voice_note/server` works the same). The chat service runs Pi in RPC mode with coding tools enabled and the `workspace/` directory mounted at `/workspace`.
+This starts all four services via Docker Compose. Pi has coding tools enabled and `workspace/` mounted at `/workspace`.
 
 ## Run (Host)
 
-Requires **Node.js >= 22** (for Pi). Install Pi once:
+With **Node.js >= 22**, install Pi and start llama.cpp:
 
 ```bash
-cd voice_note/server && npm install
+cd voice_note/server
+npm install
+docker compose up -d llamacpp
 ```
 
-The chat server resolves the `pi` executable from `server/node_modules/.bin` or from `PATH` (e.g. a global install); it never installs anything implicitly.
-
-Start the llama.cpp model server (simplest via Compose):
-
-```bash
-docker compose up llamacpp
-```
-
-Then start the Python servers:
+From `voice_note/`, run each server in a separate terminal:
 
 ```bash
 python -m server.stt.stt
@@ -117,8 +110,6 @@ python -m server.tts.tts
 ```
 
 On startup, the STT and TTS servers run a short warmup pass to prime CUDA before accepting connections.
-
-The chat service writes `voice_note/pi-agent/models.json` automatically on startup, pointing at `http://localhost:8080/v1`.
 
 ### Environment Variables
 
@@ -130,7 +121,7 @@ The chat service writes `voice_note/pi-agent/models.json` automatically on start
 | `TTS_URI` | `ws://localhost:12347` | TTS websocket URI |
 | `CHAT_URI` | `ws://localhost:12346` | Chat server WebSocket URI (for STT) |
 | `CONVERSATIONS_DIR` | `workspace/conversations` | Where STT stores conversation text + audio |
-| `DEBUG` | (unset) | Set to enable per-connection debug log files in `logs/` |
+| `DEBUG` | (unset) | Set to log sent and received messages per connection in `logs/` |
 | `CHAT_LOG_LEVEL` | `INFO` | Chat server log verbosity (e.g. `DEBUG` logs every pi RPC event) |
 
 In Docker, `compose.yml` sets `CHAT_URI`, `TTS_URI`, `LLAMACPP_BASE_URL`, `CHAT_AGENT_CWD` and `CONVERSATIONS_DIR` to the Docker service names and container paths. On the host, the URIs default to `localhost` instead.
@@ -139,23 +130,9 @@ In Docker, `compose.yml` sets `CHAT_URI`, `TTS_URI`, `LLAMACPP_BASE_URL`, `CHAT_
 
 The Pi agent reads its configuration from `voice_note/pi-agent/`:
 
-- **`models.template.json`** in `voice_note/pi-agent/` defines the model provider. On startup, the chat
-  server generates `models.json` from it (gitignored), substituting `LLAMACPP_BASE_URL` as `baseUrl`;
-  all other settings are read from the committed template. To change the model or provider, edit this
-  file directly. The model `id` must match the `--alias` the llama.cpp server is started with in
-  `compose.yml` (the chat server derives its `--model` argument from the same template).
-- **`SYSTEM.md`** in `voice_note/pi-agent/` defines the complete system prompt for the assistant,
-  replacing Pi's default coding agent prompt with a concise, voice-oriented general assistant prompt.
-- **`extensions/`** in `voice_note/pi-agent/` holds Pi TypeScript extensions, loaded automatically
-  at startup. Currently `thinking-toggle.ts`, which adds the `set_thinking` tool for switching the
-  model's thinking mode on or off (Pi is started with `--thinking off`; `set_thinking` is included
-  in both tool sets configured via `CHAT_TOOLS`).
-
-### Debug Logging
-
-Set `DEBUG=1` to enable detailed per-connection log files in `logs/`. Each connection (client,
-chat, tts) writes a separate file with all sent and received messages. Useful for tracing
-interruption handling and message flow.
+- `models.template.json` generates `models.json` on startup. The model `id` must match the llama.cpp `--alias` in `compose.yml`.
+- `SYSTEM.md` sets the assistant's language and speaking style.
+- `extensions/thinking-toggle.ts` adds `set_thinking`. For Muse, off (default) means `low` reasoning effort and on means `medium`. Both allow reasoning.
 
 ## Client
 
@@ -180,6 +157,7 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. On first laun
 ## Tests
 
 ```bash
-pip install pytest pytest-asyncio websockets
-cd voice_note && pytest -q
+cd voice_note
+pip install pytest pytest-asyncio -r server/shared/requirements.txt -r server/stt/requirements.txt -r server/tts/requirements.txt
+python -m pytest -q
 ```
