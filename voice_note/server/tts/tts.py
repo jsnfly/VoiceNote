@@ -1,12 +1,10 @@
 import asyncio
 import logging
-from pathlib import Path
 from typing import Optional
-import torch
-import typing as tp
 
+import torch
 from moshi.models.loaders import CheckpointInfo
-from moshi.models.tts import ConditionAttributes, Entry, LMGen, TTSModel
+from moshi.models.tts import ConditionAttributes, LMGen, State, TTSModel, script_to_entries
 
 from server.base_server import BaseServer
 from server.utils.misc import BASE_DIR
@@ -19,6 +17,16 @@ if DEVICE == 'cuda':
     torch.backends.cudnn.benchmark = True
 MODEL_DIR = BASE_DIR / 'models/tts-1.6b-en_fr'
 VOICE_PATH = BASE_DIR / 'models/tts-voices/expresso/ex01-ex02_fast_001_channel2_73s.wav.1e68beda@240.safetensors'
+
+
+def _ends_segment(word: str, seconds: float) -> bool:
+    """Prefer a sentence ending, then a clause, then any complete word."""
+    word = word.rstrip('"”’\'»)]}')
+    return (
+        (seconds >= 18 and word.endswith(('.', '!', '?', '…')))
+        or (seconds >= 23 and word.endswith((',', ';', ':', '—')))
+        or seconds >= 27
+    )
 
 
 class AsyncTTSGenerator:
@@ -40,19 +48,15 @@ class AsyncTTSGenerator:
         self.condition_tensors = tts_model.lm.condition_provider(prepared)
 
         # Queues for communication with the generation loop
-        self.text_queue: asyncio.Queue[tp.Optional[Entry]] = asyncio.Queue()
-        self.audio_queue: asyncio.Queue[tp.Optional[torch.Tensor]] = asyncio.Queue()
+        self.text_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        self.partial_word = ''
+        self.audio_queue: asyncio.Queue[Optional[torch.Tensor]] = asyncio.Queue()
 
         # State for the generation loop
-        self.lm_gen: tp.Optional[LMGen] = None
-        self.state: tp.Optional[tp.Any] = None
+        self.state: Optional[State] = None
         self.offset = 0
-        self.generation_task: tp.Optional[asyncio.Task] = None
-        self.finished = False
-        self.first_chunk_processed = False
-        # Step at which the text supply ran out (None while text is pending). Used to keep
-        # stepping past text exhaustion long enough to flush the delayed audio stream.
-        self.text_starved_step: tp.Optional[int] = None
+        self.generation_task: Optional[asyncio.Task] = None
+        self.segment_closed = False
 
     @property
     def _flush_frames(self) -> int:
@@ -66,12 +70,12 @@ class AsyncTTSGenerator:
 
         # If we are out of entries but more text might be coming,
         # prevent the model from ending the generation prematurely.
-        if not self.state.entries and not self.state.queued and not self.finished:
+        if not self.state.entries and not self.state.queued and not self.segment_closed:
             if predicted_token == self.tts_model.machine.token_ids.new_word:
                 predicted_token = self.tts_model.machine.token_ids.pad
 
         output_token, consumed_new_word = self.tts_model.machine.process(self.offset, self.state, predicted_token)
-        if consumed_new_word:
+        if consumed_new_word and self.state.transcript:
             word, step = self.state.transcript[-1]
             logger.debug("Step %s: Model consumed word -> '%s'", step, word)
         text_tokens[0] = output_token
@@ -100,82 +104,66 @@ class AsyncTTSGenerator:
         )
 
     async def _generation_loop(self):
-        """The main background task for generating audio."""
-        self.lm_gen = self._create_lm_gen()
-        self.state = self.tts_model.machine.new_state([])
-        self.offset = 0
-        mimi = self.tts_model.mimi
-        lm = self.tts_model.lm
-        machine = self.tts_model.machine
-        input_tokens = torch.full((1, lm.n_q - lm.dep_q, 1), machine.token_ids.zero, dtype=torch.long,
-                                  device=self.device)
-
+        """One response can span several independent model streams."""
         try:
-            with self.lm_gen.streaming(batch_size=1), mimi.streaming(batch_size=1):
-                while True:
-                    no_pending_text = (
-                        self.text_queue.empty()
-                        and not self.state.entries
-                        and not self.state.queued
-                    )
-                    if no_pending_text:
-                        if self.text_starved_step is None:
-                            self.text_starved_step = self.offset
-                        # Audio lags text by `_flush_frames`. Keep stepping past the text-exhaustion
-                        # point until everything already spoken has been flushed (the text hook pads
-                        # the model with silence in the meantime); only then idle while waiting for
-                        # more text.
-                        flushed = self.offset >= self.text_starved_step + self._flush_frames
-                        if flushed and not self.finished:
-                            await asyncio.sleep(0.005)
-                            continue
-                    else:
-                        self.text_starved_step = None
-
-                    # Check for new text entries to add to the state machine
-                    added_text = False
-                    while not self.text_queue.empty():
-                        entry = self.text_queue.get_nowait()
-                        if entry is None:
-                            # Sentinel from finish(); self.finished is the source of truth.
-                            continue
-                        self.state.entries.append(entry)
-                        added_text = True
-
-                    if added_text and not self.finished:
-                        # A mid-response text gap can make the machine set `end_step` prematurely
-                        # (it forces a new word after max_padding silent frames). New text revokes
-                        # that marker, so it can only stand for the actual end of the response.
-                        self.state.end_step = None
-
-                    # Check for termination conditions
-                    if (self.finished
-                            and not self.state.entries
-                            and not self.state.queued
-                            and self.state.end_step is not None
-                            and self.offset >= self.state.end_step + self._flush_frames):
-                        break
-
-                    # Generate one step
-                    with torch.inference_mode():
-                        input_tokens.fill_(machine.token_ids.zero)
-                        frame = self.lm_gen.step(input_tokens)
-
-                        if frame is not None:
-                            audio_codes = frame[:, 1:, :]
-                            if (audio_codes < 0).any():
-                                pcm = torch.zeros(mimi.frame_size, device=self.device)
-                            else:
-                                pcm = mimi.decode(audio_codes)
-                                pcm = torch.clip(pcm.squeeze(0).squeeze(0), -1, 1)
-                            await self.audio_queue.put(pcm)
-
-                    self.offset += 1
-                    await asyncio.sleep(0)  # Yield control without adding latency
+            while (word := await self.text_queue.get()) is not None:
+                if await self._generate_segment(word):
+                    break
         except asyncio.CancelledError:
             logger.debug('Generation loop cancelled.')
         finally:
-            await self.audio_queue.put(None)  # Sentinel to signal end of audio
+            await self.audio_queue.put(None)  # Only the response has an end-of-audio sentinel.
+
+    async def _generate_segment(self, first_word: str) -> bool:
+        """Flush this segment's delayed audio. Return True if we consumed the end of the response."""
+        lm_gen = self._create_lm_gen()
+        self.offset = 0
+        self.segment_closed = False
+        end_of_response = False
+        mimi = self.tts_model.mimi
+        lm = self.tts_model.lm
+        machine = self.tts_model.machine
+        self.state = machine.new_state(self.tts_model.prepare_script([first_word], padding_between=1))
+        input_tokens = torch.full((1, lm.n_q - lm.dep_q, 1), machine.token_ids.zero, dtype=torch.long,
+                                  device=self.device)
+
+        with lm_gen.streaming(batch_size=1), mimi.streaming(batch_size=1):
+            while True:
+                flushed = (self.state.end_step is not None
+                           and self.offset >= self.state.end_step + self._flush_frames)
+                # Only commit the next word and the model's required lookahead. Even if
+                # the whole reply is queued, the split follows actual generation time.
+                while not self.segment_closed and len(self.state.entries) <= machine.second_stream_ahead:
+                    if self.text_queue.empty() and not flushed:
+                        break  # Keep generating until the delayed audio has caught up.
+                    word = await self.text_queue.get()
+                    if word is None:
+                        end_of_response = True
+                        self.segment_closed = True
+                        break
+
+                    # Only the first word of each segment gets the speaker prefix and its padding.
+                    self.state.entries.extend(script_to_entries(
+                        self.tts_model.tokenizer, machine.token_ids, mimi.frame_rate, [word],
+                        multi_speaker=False, padding_between=1))
+                    self.state.end_step = None  # Revoke any tentative end caused by a text gap.
+                    flushed = False
+                    self.segment_closed = _ends_segment(word, self.offset / mimi.frame_rate)
+
+                if flushed:
+                    return end_of_response
+
+                with torch.inference_mode():
+                    frame = lm_gen.step(input_tokens)
+                    if frame is not None:
+                        audio_codes = frame[:, 1:, :]
+                        # Negative codes are delay placeholders. Only send decoded audio.
+                        if not (audio_codes < 0).any():
+                            pcm = mimi.decode(audio_codes)
+                            self.audio_queue.put_nowait(torch.clip(pcm.squeeze(0).squeeze(0), -1, 1))
+
+                self.offset += 1
+                await asyncio.sleep(0)  # Yield control without adding latency
 
     async def start(self):
         """Starts the generation background task."""
@@ -184,29 +172,19 @@ class AsyncTTSGenerator:
         self.generation_task = asyncio.create_task(self._generation_loop())
 
     async def add_text(self, text: str):
-        """Adds a piece of text to be synthesized."""
-        logger.debug("Streaming in text: '%s'", text)
-        entries = self.tts_model.prepare_script([text], padding_between=1)
-
-        if not self.first_chunk_processed:
-            if entries:
-                self.first_chunk_processed = True
-        else:
-            # This is a subsequent chunk, remove the speaker token that was added by prepare_script.
-            if entries and entries[0].tokens:
-                token_ids = self.tts_model.machine.token_ids
-                if entries[0].tokens[0] in [token_ids.main, token_ids.other]:
-                    entries[0].tokens.pop(0)
-
-        for entry in entries:
-            await self.text_queue.put(entry)
+        """Hold the last word until whitespace confirms that it is complete."""
+        text = self.partial_word + text
+        words = text.split()
+        self.partial_word = words.pop() if text and not text[-1].isspace() else ''
+        for word in words:
+            await self.text_queue.put(word)
 
     async def finish(self):
         """Signals that no more text will be added."""
-        self.finished = True
+        await self.add_text(' ')
         await self.text_queue.put(None)
 
-    async def get_audio_chunk(self) -> tp.Optional[torch.Tensor]:
+    async def get_audio_chunk(self) -> Optional[torch.Tensor]:
         """Retrieves the next available chunk of audio (None signals the end of the stream)."""
         return await self.audio_queue.get()
 
@@ -224,9 +202,7 @@ class AsyncTTSGenerator:
         # Clear queues
         self.audio_queue = asyncio.Queue()
         self.text_queue = asyncio.Queue()
-        self.finished = False
-        self.first_chunk_processed = False
-        self.text_starved_step = None
+        self.partial_word = ''
         await self.start()
 
 
@@ -275,7 +251,6 @@ class TTSServer(BaseServer):
         try:
             request_id = None
             finished = False
-            text_buffer = ''
 
             text_task = asyncio.create_task(self.streams['client'].get())
             audio_task = asyncio.create_task(self.generator.get_audio_chunk())
@@ -322,18 +297,12 @@ class TTSServer(BaseServer):
                             audio_task = asyncio.create_task(self.generator.get_audio_chunk())
                             request_id = msg['id']
                             finished = False
-                            text_buffer = ''
 
-                        text_buffer += msg.get('text', '')
-                        if msg['status'] == 'FINISHED':
-                            finished = True
-                        if text_buffer and (len(text_buffer.split()) >= 2 or finished):
-                            # Only add whole words or the end of the text.
-                            await self.generator.add_text(text_buffer)
-                            text_buffer = ''
-                        if finished and not self.generator.finished:
-                            # finish() queues a sentinel; calling it repeatedly would pile them up.
-                            await self.generator.finish()
+                        if not finished:
+                            await self.generator.add_text(msg.get('text', ''))
+                            if msg['status'] == 'FINISHED':
+                                finished = True
+                                await self.generator.finish()
                         text_task = asyncio.create_task(self.streams['client'].get())
                 except StreamReset:
                     # Unified reset dance: reached via the reset event or via a stale send that
@@ -350,7 +319,6 @@ class TTSServer(BaseServer):
                     await self.generator.restart()
                     request_id = None
                     finished = False
-                    text_buffer = ''
                     text_task = asyncio.create_task(self.streams['client'].get())
                     audio_task = asyncio.create_task(self.generator.get_audio_chunk())
                     reset_waiter = asyncio.create_task(self.streams['client'].reset_event.wait())
