@@ -7,7 +7,7 @@ import pytest
 import torch
 from moshi.models.tts import StateMachine, TokenIds, script_to_entries
 
-from server.tts.tts import AsyncTTSGenerator, _ends_segment
+from server.tts.tts import AsyncTTSGenerator
 
 
 @pytest.fixture
@@ -33,15 +33,6 @@ def generator():
     return gen
 
 
-def test_segment_boundaries():
-    assert not _ends_segment('Short.', 17)
-    assert _ends_segment('“Really?”', 18)
-    assert not _ends_segment('pause,', 22)
-    assert _ends_segment('pause,', 23)
-    assert not _ends_segment('plain', 26)
-    assert _ends_segment('plain', 27)
-
-
 async def test_word_fragments_and_final_word(generator):
     await generator.add_text('the syl')
     assert generator.text_queue.get_nowait() == 'the'
@@ -53,43 +44,31 @@ async def test_word_fragments_and_final_word(generator):
     assert [generator.text_queue.get_nowait() for _ in range(4)] == ['syllogisms.', "It's", 'fine', None]
 
 
-@pytest.mark.parametrize('text, streams', [(' \n', 0), ('word ' * 21 + 'end.', 1)])
-async def test_finish_does_not_start_an_empty_segment(generator, text, streams):
+async def test_empty_reply_skips_synthesis(generator):
+    await generator.start()
+    await generator.add_text(' \n')
+    await generator.finish()
+    await asyncio.wait_for(generator.generation_task, timeout=2)
+    generator.tts_model.mimi.streaming.assert_not_called()
+    assert await generator.get_audio_chunk() is None
+
+
+async def test_long_reply_uses_one_stream(generator):
+    text = ' '.join(f'Sentence {i}, with some words.' for i in range(30))
     await generator.start()
     await generator.add_text(text)
     await generator.finish()
     await asyncio.wait_for(generator.generation_task, timeout=2)
-    assert generator.tts_model.mimi.streaming.call_count == streams
-    assert (await generator.get_audio_chunk() is None) == (streams == 0)
 
-
-async def test_segmented_response(generator):
-    sentences = [' '.join(f'word{i}' for i in range(22)) + '.', ' '.join(['long'] * 40), 'end']
-    states = []
-    new_state = generator.tts_model.machine.new_state
-
-    def record_state(entries):
-        states.append(new_state(entries))
-        return states[-1]
-
-    generator.tts_model.machine.new_state = record_state
-    await generator.start()
-    await generator.add_text(' '.join(sentences))
-    await generator.finish()
-    await asyncio.wait_for(generator.generation_task, timeout=2)
-
-    segments = [[word for word, _ in state.transcript] for state in states]
-    assert len(segments) == generator.tts_model.mimi.streaming.call_count == 3
-    assert segments[0] == sentences[0].split()
-    assert [word for segment in segments for word in segment] == ' '.join(sentences).split()
+    generator.tts_model.mimi.streaming.assert_called_once()
+    assert [word for word, _ in generator.state.transcript] == text.split()
     frames = []
     while (frame := generator.audio_queue.get_nowait()) is not None:
         frames.append(frame.item())
     assert generator.audio_queue.empty()
     delay = generator.tts_model.delay_steps
-    assert all(frames)  # No synthetic silence at startup or between segments.
-    total = sum(state.end_step + generator._flush_frames for state in states)
-    assert len(frames) == total - delay * len(states)
+    assert all(frames)  # No synthetic silence at startup.
+    assert len(frames) == generator.state.end_step + generator._flush_frames - delay
 
 
 async def test_text_gap_keeps_response_open(generator):

@@ -19,23 +19,8 @@ MODEL_DIR = BASE_DIR / 'models/tts-1.6b-en_fr'
 VOICE_PATH = BASE_DIR / 'models/tts-voices/expresso/ex01-ex02_fast_001_channel2_73s.wav.1e68beda@240.safetensors'
 
 
-def _ends_segment(word: str, seconds: float) -> bool:
-    """Prefer a sentence ending, then a clause, then any complete word."""
-    word = word.rstrip('"”’\'»)]}')
-    return (
-        (seconds >= 18 and word.endswith(('.', '!', '?', '…')))
-        or (seconds >= 23 and word.endswith((',', ';', ':', '—')))
-        or seconds >= 27
-    )
-
-
 class AsyncTTSGenerator:
-    """
-    A class to handle TTS generation asynchronously.
-
-    It manages the model state and runs the generation loop in a background task,
-    allowing for streaming of text input and audio output.
-    """
+    """Stream complete words through one TTS and Mimi session per reply."""
 
     def __init__(self, tts_model: TTSModel, condition_attributes: ConditionAttributes):
         self.tts_model = tts_model
@@ -56,7 +41,7 @@ class AsyncTTSGenerator:
         self.state: Optional[State] = None
         self.offset = 0
         self.generation_task: Optional[asyncio.Task] = None
-        self.segment_closed = False
+        self.finished = False
 
     @property
     def _flush_frames(self) -> int:
@@ -70,7 +55,7 @@ class AsyncTTSGenerator:
 
         # If we are out of entries but more text might be coming,
         # prevent the model from ending the generation prematurely.
-        if not self.state.entries and not self.state.queued and not self.segment_closed:
+        if not self.state.entries and not self.state.queued and not self.finished:
             if predicted_token == self.tts_model.machine.token_ids.new_word:
                 predicted_token = self.tts_model.machine.token_ids.pad
 
@@ -104,22 +89,19 @@ class AsyncTTSGenerator:
         )
 
     async def _generation_loop(self):
-        """One response can span several independent model streams."""
         try:
-            while (word := await self.text_queue.get()) is not None:
-                if await self._generate_segment(word):
-                    break
+            first_word = await self.text_queue.get()
+            if first_word is not None:
+                await self._synthesize(first_word)
         except asyncio.CancelledError:
             logger.debug('Generation loop cancelled.')
         finally:
-            await self.audio_queue.put(None)  # Only the response has an end-of-audio sentinel.
+            await self.audio_queue.put(None)
 
-    async def _generate_segment(self, first_word: str) -> bool:
-        """Flush this segment's delayed audio. Return True if we consumed the end of the response."""
+    async def _synthesize(self, first_word: str) -> None:
         lm_gen = self._create_lm_gen()
         self.offset = 0
-        self.segment_closed = False
-        end_of_response = False
+        self.finished = False
         mimi = self.tts_model.mimi
         lm = self.tts_model.lm
         machine = self.tts_model.machine
@@ -131,27 +113,22 @@ class AsyncTTSGenerator:
             while True:
                 flushed = (self.state.end_step is not None
                            and self.offset >= self.state.end_step + self._flush_frames)
-                # Only commit the next word and the model's required lookahead. Even if
-                # the whole reply is queued, the split follows actual generation time.
-                while not self.segment_closed and len(self.state.entries) <= machine.second_stream_ahead:
-                    if self.text_queue.empty() and not flushed:
-                        break  # Keep generating until the delayed audio has caught up.
+                # During a text gap, flush delayed audio before waiting for more words.
+                while not self.finished and (flushed or not self.text_queue.empty()):
                     word = await self.text_queue.get()
                     if word is None:
-                        end_of_response = True
-                        self.segment_closed = True
+                        self.finished = True
                         break
 
-                    # Only the first word of each segment gets the speaker prefix and its padding.
+                    # prepare_script already added the speaker token to the first word.
                     self.state.entries.extend(script_to_entries(
                         self.tts_model.tokenizer, machine.token_ids, mimi.frame_rate, [word],
                         multi_speaker=False, padding_between=1))
                     self.state.end_step = None  # Revoke any tentative end caused by a text gap.
                     flushed = False
-                    self.segment_closed = _ends_segment(word, self.offset / mimi.frame_rate)
 
                 if flushed:
-                    return end_of_response
+                    return
 
                 with torch.inference_mode():
                     frame = lm_gen.step(input_tokens)

@@ -8,7 +8,7 @@ The server runs three WebSocket services, chained in a pipeline:
 
 - **STT** receives audio from the client, transcribes it with Whisper, then forwards the transcription to Chat and relays Chat/TTS responses back to the client.
 - **Chat** runs [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) in RPC mode with llama.cpp and streams the reply to the client and TTS.
-- **[TTS](voice_note/server/tts/tts.py)** feeds complete words to Kyutai TTS and streams PCM audio back to the client. It splits long replies into segments to keep the voice consistent.
+- **[TTS](voice_note/server/tts/tts.py)** feeds complete words to Kyutai TTS and streams PCM audio back to the client in one continuous stream per reply.
 
 All three services inherit from `BaseServer`, which manages the WebSocket connection lifecycle. The `StreamingConnection` class handles bidirectional send/recv over asyncio queues with ID-based message validation and a reset event, which lets servers cancel in-flight work eagerly (see [Interruption Mechanism](#interruption-mechanism)).
 
