@@ -75,12 +75,12 @@ The `PiRpcClient` class manages the subprocess lifecycle and provides `prompt()`
 
 ## Setup
 
-Download the following models. Paths are relative to `voice_note/`:
+Place the models at these paths relative to `voice_note/`:
 
 1. **Speech-to-text**: https://huggingface.co/openai/whisper-large-v3-turbo → `models/whisper-large-v3-turbo`
 2. **Chat**: [Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/blob/main/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf) → `models/chat/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/`
-3. **Text-to-speech**: https://huggingface.co/kyutai/tts-1.6b-en_fr → `models/tts-1.6b-en_fr`
-   and https://huggingface.co/kyutai/tts-voices → `models/tts-voices`
+3. **Text-to-speech**: Follow the [Thorsten Mini example](https://github.com/jsnfly/kyutai-tts-finetune#try-it-with-public-speech)
+   and copy the complete `exports/mini/` directory, including the learned voice, to `models/tts-1.6b-thorsten/`.
 
 ## Run (Docker)
 
@@ -131,7 +131,7 @@ In Docker, `compose.yml` sets `CHAT_URI`, `TTS_URI`, `LLAMACPP_BASE_URL`, `CHAT_
 The Pi agent reads its configuration from `voice_note/pi-agent/`:
 
 - `models.template.json` generates `models.json` on startup. The model `id` must match the llama.cpp `--alias` in `compose.yml`.
-- `SYSTEM.md` sets the assistant's language and speaking style.
+- `SYSTEM.md` sets the assistant's speaking style and tool instructions.
 - `extensions/thinking-toggle.ts` adds `set_thinking`. For Muse, off (default) means `low` reasoning effort and on means `medium`. Both allow reasoning.
 
 ## Client

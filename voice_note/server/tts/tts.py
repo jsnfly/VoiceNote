@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from typing import Optional
 
@@ -15,8 +16,7 @@ logger = logging.getLogger(__name__)
 DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
 if DEVICE == 'cuda':
     torch.backends.cudnn.benchmark = True
-MODEL_DIR = BASE_DIR / 'models/tts-1.6b-en_fr'
-VOICE_PATH = BASE_DIR / 'models/tts-voices/expresso/ex01-ex02_fast_001_channel2_73s.wav.1e68beda@240.safetensors'
+MODEL_DIR = BASE_DIR / 'models/tts-1.6b-thorsten'
 
 
 class AsyncTTSGenerator:
@@ -186,15 +186,17 @@ class AsyncTTSGenerator:
 class TTSServer(BaseServer):
     def __init__(self, host: str, port: int):
         super().__init__('tts', host, port)
+        config_path = MODEL_DIR / 'config.json'
+        config = json.loads(config_path.read_text())
         checkpoint_info = CheckpointInfo.from_hf_repo(
-            'DUMMY_REPO',  # Repo name is not used when all paths are local
-            moshi_weights=MODEL_DIR / 'dsm_tts_1e68beda@240.safetensors',
-            mimi_weights=MODEL_DIR / 'tokenizer-e351c8d8-checkpoint125.safetensors',
-            tokenizer=MODEL_DIR / 'tokenizer_spm_8k_en_fr_audio.model',
-            config_path=MODEL_DIR / 'config.json',
+            '', config_path=config_path,
+            moshi_weights=MODEL_DIR / config['moshi_name'],
+            mimi_weights=MODEL_DIR / config['mimi_name'],
+            tokenizer=MODEL_DIR / config['tokenizer_name'],
         )
-        tts_model = TTSModel.from_checkpoint_info(checkpoint_info, n_q=32, temp=0.6, device=DEVICE)
-        condition_attributes = tts_model.make_condition_attributes([VOICE_PATH], cfg_coef=2.0)
+        tts_model = TTSModel.from_checkpoint_info(checkpoint_info, device=DEVICE)
+        voice = MODEL_DIR / f'voice.wav{tts_model.voice_suffix}'
+        condition_attributes = tts_model.make_condition_attributes([voice])
         self.generator = AsyncTTSGenerator(tts_model, condition_attributes)
 
         self.audio_config = {
